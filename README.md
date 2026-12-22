@@ -23,12 +23,16 @@ configs:
     path: data/full/bigram.parquet
   - split: trigram
     path: data/full/trigram.parquet
+  - split: particle_punct
+    path: data/full/particle_punct.parquet
 - config_name: permissive
   data_files:
   - split: bigram
     path: data/permissive/bigram.parquet
   - split: trigram
     path: data/permissive/trigram.parquet
+  - split: particle_punct
+    path: data/permissive/particle_punct.parquet
 ---
 
 # Japanese Zero-Query Next-Word N-gram (`japanese-zero-query-ngram`)
@@ -43,6 +47,7 @@ Unlike raw morphological n-grams (which over-predict single-character particles 
 - **Two-Tier UniDic 2.1.2 Phraselet Grammar**:
   - Merges short-unit compound nouns/suffixes (`可能 + 性` -> `可能性`, `ご + 確認` -> `ご確認`) and compound postpositions (`に + つい + て` -> `について`).
   - Extracts both **inter-bunsetsu** transitions (`打ち合わせを -> お願いします`, `いつも + ありがとう -> ございます`) and **intra-bunsetsu** stem-to-predicate / te-form-to-auxiliary transitions (`ご連絡 -> いたします`, `問題 -> ありません`, `雨が + 降って -> きました`).
+  - Separately mines **grammatical `nominal_stem -> case/topic particle` and `clause/predicate -> punctuation` distributions** (`context_kind = "particle_punct"`, e.g. `私 -> は,の,も,が`, `ご飯 -> を,が`, `お疲れ様です -> 。,！,、`, `しかし -> 、`) in an isolated budget so runtime IMEs can toggle Gboard-style particle/punctuation suggestions on or off without evicting content words.
 - **Domain-Normalized Mixture & Stupid-Backoff Unified Score**:
   - Normalizes per-domain transition distributions across web prose, conversational chat, user questions, and encyclopedia prose so large web crawls never drown out natural spoken/polite Japanese.
   - Prunes redundant trigrams using lift over bigram ($\hat{P}(y \mid x_2, x_1) / \hat{P}(y \mid x_1) \ge 1.8$ or rank promotion) and produces a unified 12-bit quantized score (`1..4095`).

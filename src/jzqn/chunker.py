@@ -63,6 +63,25 @@ _COMPOUND_POSTPOSITIONS: tuple[tuple[str, ...], ...] = (
 _NOMINAL_HEAD_POS1 = frozenset({"名詞", "代名詞", "形状詞"})
 _CONTENT_START_POS1 = frozenset({"名詞", "代名詞", "形状詞", "動詞", "形容詞", "副詞", "連体詞", "接続詞", "感動詞"})
 
+# Allowed grammatical case/topic particles and punctuation for Gboard-style post-commit prediction
+_ALLOWED_PARTICLE_TARGETS = frozenset(
+    {"は", "が", "を", "に", "で", "と", "の", "も", "へ", "や", "から", "まで", "より", "には", "では", "とは", "など", "とか"}
+)
+_HIRAGANA_PRONOUN_STEMS = frozenset(
+    {
+        "これ", "それ", "あれ", "どれ", "ここ", "そこ", "あそこ", "どこ",
+        "こちら", "そちら", "あちら", "どちら", "だれ", "なに", "いつ",
+        "わたし", "ぼく", "みんな", "あなた", "どなた",
+    }
+)
+_SENTENCE_END_PUNCT_MAP: dict[str, str] = {
+    "。": "。",
+    "？": "？",
+    "?": "？",
+    "！": "！",
+    "!": "！",
+}
+
 
 def katakana_to_hiragana(text: str) -> str:
     """Convert katakana code points (U+30A1..U+30F6) to hiragana."""
@@ -443,15 +462,133 @@ class PhraseletChunker:
 
     def extract_transitions(self, sentence: str) -> list[ExtractedTransition]:
         """Extract all valid Bigram & Trigram phraselet transitions from a clean sentence."""
+        content_trs, _ = self.extract_all_transitions(sentence)
+        return content_trs
+
+    def extract_particle_and_punct_transitions(self, sentence: str) -> list[ExtractedTransition]:
+        """Extract grammatical `nominal_stem -> particle` and `clause/predicate -> punctuation` edges."""
+        _, pp_trs = self.extract_all_transitions(sentence)
+        return pp_trs
+
+    def extract_all_transitions(
+        self,
+        sentence: str,
+    ) -> tuple[list[ExtractedTransition], list[ExtractedTransition]]:
+        """Single-pass extraction of both content phraselet n-grams and grammatical particle/punct edges."""
+        morphemes = self.tokenize(sentence)
+        if not morphemes:
+            return [], []
+
+        clauses: list[list[Bunsetsu]] = []
+        current_clause: list[Bunsetsu] = []
+        current_buf: list[Morpheme] = []
+        pp_out: list[ExtractedTransition] = []
+
+        def emit_stem_particle(b: Bunsetsu) -> None:
+            if (
+                b.stem_surface
+                and b.particle_surface in _ALLOWED_PARTICLE_TARGETS
+                and not b.has_unk
+                and not b.has_person_name
+                and is_valid_context_key(b.stem_surface)
+            ):
+                if _PURE_HIRAGANA_RE.match(b.stem_surface) and b.stem_surface not in _HIRAGANA_PRONOUN_STEMS:
+                    return
+                pp_out.append(
+                    ExtractedTransition(
+                        prev2="",
+                        prev1=b.stem_surface,
+                        target=b.particle_surface,
+                        target_reading=b.particle_reading or b.particle_surface,
+                        context_kind="particle_punct",
+                    )
+                )
+
+        def emit_punct_after_bunsetsu(b: Bunsetsu, punct: str) -> None:
+            if b.has_unk or b.has_person_name or not is_valid_context_key(b.surface) or not b.morphemes:
+                return
+            tail = b.morphemes[-1]
+            head = b.morphemes[0]
+            if punct == "、":
+                is_conj_or_adv = len(b.morphemes) == 1 and head.pos1 in ("接続詞", "副詞")
+                is_particle_marked = tail.pos1 == "助詞"
+                is_continuative_pred = (
+                    tail.pos1 in ("動詞", "形容詞", "助動詞")
+                    and (tail.c_form.startswith("連用形") or tail.c_form.startswith("仮定形"))
+                )
+                if is_conj_or_adv or is_particle_marked or is_continuative_pred:
+                    pp_out.append(
+                        ExtractedTransition(
+                            prev2="",
+                            prev1=b.surface,
+                            target="、",
+                            target_reading="、",
+                            context_kind="particle_punct",
+                        )
+                    )
+            else:
+                is_complete_pred = (
+                    tail.pos1 in ("動詞", "形容詞", "助動詞", "感動詞")
+                    and not _is_incomplete_inflection_tail(tail)
+                )
+                is_final_particle = tail.pos1 == "助詞" and tail.pos2 == "終助詞"
+                if is_complete_pred or is_final_particle:
+                    pp_out.append(
+                        ExtractedTransition(
+                            prev2="",
+                            prev1=b.surface,
+                            target=punct,
+                            target_reading=punct,
+                            context_kind="particle_punct",
+                        )
+                    )
+
+        def flush_bunsetsu() -> Bunsetsu | None:
+            if not current_buf:
+                return None
+            b = self._build_bunsetsu(current_buf)
+            current_buf.clear()
+            current_clause.append(b)
+            emit_stem_particle(b)
+            return b
+
+        def flush_clause() -> Bunsetsu | None:
+            b = flush_bunsetsu()
+            if current_clause:
+                clauses.append(list(current_clause))
+                current_clause.clear()
+            return b
+
+        for m in morphemes:
+            if m.pos1 in ("補助記号", "記号", "空白"):
+                if m.surface == "、":
+                    b = flush_bunsetsu()
+                    if b is not None:
+                        emit_punct_after_bunsetsu(b, "、")
+                else:
+                    b = flush_clause()
+                    if b is not None and m.surface in _SENTENCE_END_PUNCT_MAP:
+                        emit_punct_after_bunsetsu(b, _SENTENCE_END_PUNCT_MAP[m.surface])
+                continue
+
+            if not current_buf:
+                current_buf.append(m)
+                continue
+
+            if self._starts_new_bunsetsu(current_buf, m):
+                flush_bunsetsu()
+            current_buf.append(m)
+
+        flush_clause()
+
         out: list[ExtractedTransition] = []
-        for clause in self.segment_clauses(sentence):
-            n = len(clause)
+        _DROPPABLE_PARTICLES = ("は", "が", "を", "も")
+        for clause in clauses:
             for idx, curr in enumerate(clause):
                 has_unk = curr.has_unk
                 has_person = curr.has_person_name
                 tail_m = curr.morphemes[-1] if curr.morphemes else None
 
-                # 1. Compound postposition extraction within `curr`: e.g. 'それ' -> 'について'
                 if (
                     curr.stem_surface
                     and curr.particle_surface
@@ -470,7 +607,6 @@ class PhraseletChunker:
                         )
                     )
 
-                # 2. Intra-bunsetsu split transition: e.g. 'ご連絡' -> 'いたします', '雨が' + '降って' -> 'きました'
                 if curr.intra_split is not None and not has_unk and not has_person:
                     h_surf, _h_read, r_surf, r_read = curr.intra_split
                     if is_valid_context_key(h_surf) and is_valid_target_phrase(r_surf, tail_m):
@@ -500,7 +636,6 @@ class PhraseletChunker:
                                     )
                                 )
 
-                # 3. Inter-bunsetsu Bigram & Trigram predicting `curr`
                 if idx >= 1 and is_valid_target_phrase(
                     curr.surface,
                     tail_m,
@@ -518,10 +653,6 @@ class PhraseletChunker:
                                 context_kind="bunsetsu",
                             )
                         )
-                        # Stem Bigram: only allow dropping topic/subject/object particles ('は', 'が', 'を', 'も')
-                        # where zero-particle colloquial omission is grammatical (e.g., '確認[を] -> お願いします',
-                        # '可能性[が] -> あります'), never obligatory 'に'/'と'/'で' ('お世話[に] -> なった').
-                        _DROPPABLE_PARTICLES = ("は", "が", "を", "も")
                         if (
                             prev1.stem_surface
                             and prev1.particle_surface in _DROPPABLE_PARTICLES
@@ -538,7 +669,6 @@ class PhraseletChunker:
                                 )
                             )
 
-                        # Inter-bunsetsu Trigram: (prev2 + prev1) -> curr
                         if idx >= 2:
                             prev2 = clause[idx - 2]
                             if (
@@ -555,7 +685,6 @@ class PhraseletChunker:
                                         context_kind="bunsetsu",
                                     )
                                 )
-                                # Mixed Trigram: only when prev1 has a droppable topic/case particle
                                 if (
                                     prev1.stem_surface
                                     and prev1.particle_surface in _DROPPABLE_PARTICLES
@@ -572,4 +701,4 @@ class PhraseletChunker:
                                             context_kind="stem",
                                         )
                                     )
-        return out
+        return out, pp_out

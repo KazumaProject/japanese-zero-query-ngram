@@ -79,11 +79,18 @@ def write_tsv_zst(
     bigrams: list[ScoredNgramRecord],
     trigrams: list[ScoredNgramRecord],
     path: Path,
-) -> None:
+    particle_punct: list[ScoredNgramRecord] | None = None,
+) -> int:
     """Write deterministic UTF-8 sorted `.tsv.zst` consumed by `kotlin-kana-kanji-converter`."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    content_pairs = {(r.context_key, r.target) for r in bigrams} | {
+        (r.context_key, r.target) for r in trigrams
+    }
+    dedup_pp = [
+        r for r in (particle_punct or ()) if (r.context_key, r.target) not in content_pairs
+    ]
     merged = sorted(
-        bigrams + trigrams,
+        bigrams + trigrams + dedup_pp,
         key=lambda r: (
             r.context_key.encode("utf-8"),
             -r.quantized_score,
@@ -102,6 +109,7 @@ def write_tsv_zst(
                 f"{r.target}\t{r.target_reading}\t{r.quantized_score}\t{r.context_kind}\n"
             )
             zw.write(line.encode("utf-8"))
+    return len(merged)
 
 
 def export_dataset_bundle(
@@ -111,6 +119,8 @@ def export_dataset_bundle(
     full_trigrams: list[ScoredNgramRecord],
     permissive_bigrams: list[ScoredNgramRecord],
     permissive_trigrams: list[ScoredNgramRecord],
+    full_particle_punct: list[ScoredNgramRecord] | None = None,
+    permissive_particle_punct: list[ScoredNgramRecord] | None = None,
     stream_stats: dict[str, DomainStreamStats],
     scoring_config: ScoringConfig,
     leak_benchmark_files: list[str],
@@ -119,6 +129,8 @@ def export_dataset_bundle(
 ) -> dict[str, Any]:
     """Write all Parquet, `.tsv.zst`, `manifest.json`, and `SHA256SUMS` files."""
     output_dir.mkdir(parents=True, exist_ok=True)
+    full_pp = list(full_particle_punct or ())
+    perm_pp = list(permissive_particle_punct or ())
 
     full_bi_pq = output_dir / "data" / "full" / "bigram.parquet"
     full_tri_pq = output_dir / "data" / "full" / "trigram.parquet"
@@ -131,17 +143,24 @@ def export_dataset_bundle(
     write_parquet(full_trigrams, full_tri_pq)
     write_parquet(permissive_bigrams, perm_bi_pq)
     write_parquet(permissive_trigrams, perm_tri_pq)
-    write_tsv_zst(full_bigrams, full_trigrams, full_tsv)
-    write_tsv_zst(permissive_bigrams, permissive_trigrams, perm_tsv)
+    full_tsv_rows = write_tsv_zst(full_bigrams, full_trigrams, full_tsv, full_pp)
+    perm_tsv_rows = write_tsv_zst(permissive_bigrams, permissive_trigrams, perm_tsv, perm_pp)
 
     tracked_files = [
         full_bi_pq,
         full_tri_pq,
         perm_bi_pq,
         perm_tri_pq,
-        full_tsv,
-        perm_tsv,
     ]
+    if full_pp:
+        full_pp_pq = output_dir / "data" / "full" / "particle_punct.parquet"
+        write_parquet(full_pp, full_pp_pq)
+        tracked_files.append(full_pp_pq)
+    if perm_pp:
+        perm_pp_pq = output_dir / "data" / "permissive" / "particle_punct.parquet"
+        write_parquet(perm_pp, perm_pp_pq)
+        tracked_files.append(perm_pp_pq)
+    tracked_files.extend([full_tsv, perm_tsv])
     file_entries = []
     for fpath in tracked_files:
         rel = fpath.relative_to(output_dir).as_posix()
@@ -163,17 +182,24 @@ def export_dataset_bundle(
                 "license": "CC-BY-SA-4.0",
                 "bigramCount": len(full_bigrams),
                 "trigramCount": len(full_trigrams),
+                "particlePunctCount": len(full_pp),
+                "exportedTsvRowCount": full_tsv_rows,
                 "uniqueContextKeys": len(
-                    {r.context_key for r in full_bigrams} | {r.context_key for r in full_trigrams}
+                    {r.context_key for r in full_bigrams}
+                    | {r.context_key for r in full_trigrams}
+                    | {r.context_key for r in full_pp}
                 ),
             },
             "permissive": {
                 "license": "CC-BY-4.0 (with ODC-By-1.0 & BSD-3-Clause attribution; no ShareAlike)",
                 "bigramCount": len(permissive_bigrams),
                 "trigramCount": len(permissive_trigrams),
+                "particlePunctCount": len(perm_pp),
+                "exportedTsvRowCount": perm_tsv_rows,
                 "uniqueContextKeys": len(
                     {r.context_key for r in permissive_bigrams}
                     | {r.context_key for r in permissive_trigrams}
+                    | {r.context_key for r in perm_pp}
                 ),
             },
         },
@@ -241,7 +267,10 @@ def verify_export_bundle(output_dir: Path) -> dict[str, Any]:
 
     # 2. Verify Parquet schemas, score bounds, self-loop absence, and permissive license boundary
     for track in ("full", "permissive"):
-        for split_name, expected_order in (("bigram", 2), ("trigram", 3)):
+        splits_to_check: list[tuple[str, int]] = [("bigram", 2), ("trigram", 3)]
+        if manifest["tracks"][track].get("particlePunctCount", 0) > 0:
+            splits_to_check.append(("particle_punct", 2))
+        for split_name, expected_order in splits_to_check:
             pq_path = output_dir / "data" / track / f"{split_name}.parquet"
             table = pq.read_table(pq_path)
             if table.schema != PARQUET_SCHEMA:
@@ -276,8 +305,9 @@ def verify_export_bundle(output_dir: Path) -> dict[str, Any]:
         with tsv_path.open("rb") as fh, dctx.stream_reader(fh) as reader:
             text = reader.read().decode("utf-8")
         data_lines = [ln for ln in text.splitlines() if ln and not ln.startswith("#")]
-        expected_total = (
-            manifest["tracks"][track]["bigramCount"] + manifest["tracks"][track]["trigramCount"]
+        expected_total = manifest["tracks"][track].get(
+            "exportedTsvRowCount",
+            manifest["tracks"][track]["bigramCount"] + manifest["tracks"][track]["trigramCount"],
         )
         if len(data_lines) != expected_total:
             raise ValueError(

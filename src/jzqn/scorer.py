@@ -100,6 +100,77 @@ class ScoringConfig:
     max_variants_per_reading: int = 2
     max_total_bigrams: int = 65_000
     max_total_trigrams: int = 35_000
+    min_particle_punct_doc_freq: int = 10
+    min_particle_punct_cond_prob: float = 0.08
+    max_particle_punct_per_key: int = 4
+    max_total_particle_punct: int = 24_000
+
+
+DEFAULT_CURATED_PARTICLE_PUNCT_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("お疲れ様です", ("。", "！", "、")),
+    ("お疲れ様でした", ("。", "！", "、")),
+    ("ありがとうございます", ("。", "！", "、")),
+    ("ありがとうございました", ("。", "！", "、")),
+    ("おはようございます", ("。", "！", "、")),
+    ("こんにちは", ("。", "！", "、")),
+    ("こんばんは", ("。", "！", "、")),
+    ("よろしくお願いします", ("。", "！", "、")),
+    ("よろしくお願いいたします", ("。", "、")),
+    ("お願いします", ("。", "！", "、")),
+    ("お願いいたします", ("。", "、")),
+    ("ご確認ください", ("。", "、")),
+    ("ご査収ください", ("。", "、")),
+    ("ご了承ください", ("。", "、")),
+    ("申し訳ございません", ("。", "、")),
+    ("申し訳ありません", ("。", "、")),
+    ("すみません", ("。", "、", "！")),
+    ("失礼いたします", ("。", "、")),
+    ("失礼します", ("。", "！", "、")),
+    ("いかがでしょうか", ("？", "。")),
+    ("よろしいでしょうか", ("？", "。")),
+    ("いただけますでしょうか", ("？", "。")),
+    ("でしょうか", ("？", "。")),
+    ("ですか", ("？", "。")),
+    ("ますか", ("？", "。")),
+    ("思います", ("。", "、")),
+    ("思いました", ("。", "、")),
+    ("あります", ("。", "、")),
+    ("ありました", ("。", "、")),
+    ("ありません", ("。", "、")),
+    ("なります", ("。", "、")),
+    ("なりました", ("。", "、")),
+    ("いたします", ("。", "、")),
+    ("いたしました", ("。", "、")),
+    ("ございます", ("。", "！", "、")),
+    ("ございました", ("。", "！", "、")),
+    ("ください", ("。", "、", "！")),
+    ("です", ("。", "、", "！", "？")),
+    ("でした", ("。", "、", "！")),
+    ("ます", ("。", "、")),
+    ("ました", ("。", "、", "！")),
+    ("ません", ("。", "、")),
+    ("しかし", ("、",)),
+    ("また", ("、",)),
+    ("そのため", ("、",)),
+    ("したがって", ("、",)),
+    ("ちなみに", ("、",)),
+    ("なお", ("、",)),
+    ("ただ", ("、",)),
+    ("ただし", ("、",)),
+    ("ところで", ("、",)),
+    ("とりあえず", ("、",)),
+    ("まずは", ("、",)),
+    ("つきましては", ("、",)),
+    ("恐れ入りますが", ("、",)),
+    ("恐縮ですが", ("、",)),
+    ("お忙しいところ", ("、",)),
+    ("申し訳ございませんが", ("、",)),
+    ("申し訳ありませんが", ("、",)),
+    ("すみませんが", ("、",)),
+    ("今日は", ("、",)),
+    ("昨日は", ("、",)),
+    ("明日は", ("、",)),
+)
 
 
 def load_curated_rules(
@@ -571,3 +642,158 @@ def _trim_to_budget(records: list[ScoredNgramRecord], budget: int) -> list[Score
         reverse=True,
     )
     return curated + statistical[:remaining]
+
+
+def score_particle_punct_track(
+    agg: InMemoryNgramAggregator,
+    *,
+    permissive_only: bool,
+    cfg: ScoringConfig = ScoringConfig(),
+) -> list[ScoredNgramRecord]:
+    """Score domain-normalized `stem -> particle` and `clause/predicate -> punctuation` transitions."""
+    raw_weights = PERMISSIVE_TRACK_WEIGHTS if permissive_only else FULL_TRACK_WEIGHTS
+    allowed_domains = [d for d in range(NUM_CORPUS_DOMAINS) if raw_weights[d] > 0]
+    pp_weights = _active_normalized_weights(raw_weights, agg.particle_punct_domain_totals)
+    has_corpus = sum(pp_weights) > 0
+    vocab = agg.vocab
+
+    ctx_prob: dict[str, float] = defaultdict(float)
+    raw_rows: list[tuple[str, str, str, float, int, tuple[str, ...]]] = []
+
+    if has_corpus:
+        for (p1_id, tgt_id), acc in agg.particle_punct_edges.items():
+            df = acc.doc_freq_permissive if permissive_only else acc.doc_freq_full
+            if df < cfg.min_particle_punct_doc_freq:
+                continue
+            if (
+                not permissive_only
+                and acc.source_mask == (1 << DOMAIN_WIKIMEDIA)
+                and df < max(cfg.min_wikimedia_only_doc_freq, cfg.min_particle_punct_doc_freq * 2)
+            ):
+                continue
+            p1 = vocab.resolve(p1_id)
+            tgt = vocab.resolve(tgt_id)
+            if not p1 or not tgt or p1 == tgt:
+                continue
+
+            p_xy = 0.0
+            srcs: list[str] = []
+            for d in allowed_domains:
+                c_d = acc.domain_counts[d]
+                if c_d > 0 and agg.particle_punct_domain_totals[d] > 0:
+                    p_xy += pp_weights[d] * (c_d / agg.particle_punct_domain_totals[d])
+                    srcs.append(DOMAIN_NAMES[d])
+            if p_xy <= 0.0:
+                continue
+
+            ctx_prob[p1] += p_xy
+            reading = vocab.resolve(acc.reading_id) or tgt
+            raw_rows.append((p1, tgt, reading, p_xy, df, tuple(srcs)))
+
+    n_eff = cfg.effective_scale
+    by_ctx: dict[str, dict[str, ScoredNgramRecord]] = defaultdict(dict)
+
+    for p1, tgt, reading, p_xy, df, srcs in raw_rows:
+        p_x = ctx_prob[p1]
+        eff_xy = n_eff * p_xy
+        eff_x = n_eff * p_x
+        cond_prob = max(eff_xy - cfg.abs_discount, 0.0) / (eff_x + cfg.dirichlet_prior)
+        if cond_prob < cfg.min_particle_punct_cond_prob:
+            continue
+        q_score = int(round(1350 + min(cond_prob / 0.70, 1.0) * 1700))
+        q_score = min(max(q_score, 1350), 3050)
+        by_ctx[p1][tgt] = ScoredNgramRecord(
+            order=2,
+            context_key=p1,
+            prev2="",
+            prev1=p1,
+            target=tgt,
+            target_reading=reading,
+            context_kind="particle_punct",
+            weighted_count=round(eff_xy, 3),
+            doc_freq=df,
+            cond_prob=round(cond_prob, 5),
+            pmi=0.0,
+            lift_over_bigram=1.0,
+            score=round(math.log(max(cond_prob, 1e-6)), 4),
+            quantized_score=q_score,
+            rank=0,
+            sources=srcs,
+        )
+
+    # Overlay deterministic curated particle/punctuation rules (e.g., sentence-ending polite predicates)
+    for key_str, punct_targets in DEFAULT_CURATED_PARTICLE_PUNCT_RULES:
+        for rank_idx, pt in enumerate(punct_targets):
+            existing = by_ctx[key_str].get(pt)
+            srcs = tuple(sorted(set((existing.sources if existing else ()) + ("curated",))))
+            q_cur = max(3100 - rank_idx * 90, existing.quantized_score if existing else 0)
+            by_ctx[key_str][pt] = ScoredNgramRecord(
+                order=2,
+                context_key=key_str,
+                prev2="",
+                prev1=key_str,
+                target=pt,
+                target_reading=pt,
+                context_kind="particle_punct",
+                weighted_count=existing.weighted_count if existing else 100.0,
+                doc_freq=existing.doc_freq if existing else 0,
+                cond_prob=existing.cond_prob if existing else 1.0,
+                pmi=0.0,
+                lift_over_bigram=1.0,
+                score=round(1.5 - rank_idx * 0.1, 4),
+                quantized_score=min(q_cur, 3100),
+                rank=0,
+                sources=srcs,
+            )
+
+    candidates_all: list[ScoredNgramRecord] = []
+    for p1, target_map in by_ctx.items():
+        top_items = sorted(
+            target_map.values(),
+            key=lambda r: (-r.quantized_score, -r.cond_prob, r.target.encode("utf-8")),
+        )[: cfg.max_particle_punct_per_key]
+        candidates_all.extend(top_items)
+
+    # Trim to global budget while preserving curated entries and highest-mass nouns/predicates
+    if len(candidates_all) > cfg.max_total_particle_punct:
+        curated_pp = [r for r in candidates_all if "curated" in r.sources]
+        stat_pp = [r for r in candidates_all if "curated" not in r.sources]
+        rem = max(cfg.max_total_particle_punct - len(curated_pp), 0)
+        stat_pp.sort(
+            key=lambda r: (math.log1p(max(r.weighted_count, 0.0)) * 0.65 + r.cond_prob * 2.0),
+            reverse=True,
+        )
+        candidates_all = curated_pp + stat_pp[:rem]
+
+    grouped_final: dict[str, list[ScoredNgramRecord]] = defaultdict(list)
+    for rec in candidates_all:
+        grouped_final[rec.context_key].append(rec)
+
+    final_out: list[ScoredNgramRecord] = []
+    for ctx_key in sorted(grouped_final.keys(), key=lambda s: s.encode("utf-8")):
+        ordered = sorted(
+            grouped_final[ctx_key],
+            key=lambda r: (-r.quantized_score, -r.cond_prob, r.target.encode("utf-8")),
+        )
+        for rank_idx, rec in enumerate(ordered, start=1):
+            final_out.append(
+                ScoredNgramRecord(
+                    order=rec.order,
+                    context_key=rec.context_key,
+                    prev2=rec.prev2,
+                    prev1=rec.prev1,
+                    target=rec.target,
+                    target_reading=rec.target_reading,
+                    context_kind="particle_punct",
+                    weighted_count=rec.weighted_count,
+                    doc_freq=rec.doc_freq,
+                    cond_prob=rec.cond_prob,
+                    pmi=rec.pmi,
+                    lift_over_bigram=rec.lift_over_bigram,
+                    score=rec.score,
+                    quantized_score=rec.quantized_score,
+                    rank=rank_idx,
+                    sources=rec.sources,
+                )
+            )
+    return final_out

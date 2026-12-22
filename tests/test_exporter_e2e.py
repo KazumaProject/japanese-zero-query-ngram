@@ -10,7 +10,7 @@ from jzqn.aggregator import InMemoryNgramAggregator
 from jzqn.chunker import PhraseletChunker
 from jzqn.exporter import export_dataset_bundle, verify_export_bundle
 from jzqn.hf_publish import publish_to_huggingface
-from jzqn.scorer import ScoringConfig, load_curated_rules, score_track
+from jzqn.scorer import ScoringConfig, load_curated_rules, score_particle_punct_track, score_track
 from jzqn.sources import DOMAIN_CHAT_PERSONA, DOMAIN_FINEWEB2, DomainStreamStats
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -42,18 +42,33 @@ def test_real_curated_tsv_files_parse_cleanly_and_export_e2e(tmp_path: Path) -> 
     ]
     for doc_uid in range(1, 6):
         trs_w = []
+        pp_w = []
         for s in sample_sents_web:
             trs_w.extend(chunker.extract_transitions(s))
+            pp_w.extend(chunker.extract_particle_and_punct_transitions(s))
         agg.observe_document_transitions(DOMAIN_FINEWEB2, doc_uid, trs_w)
+        agg.observe_particle_punct_transitions(DOMAIN_FINEWEB2, doc_uid, pp_w)
 
         trs_c = []
+        pp_c = []
         for s in sample_sents_chat:
             trs_c.extend(chunker.extract_transitions(s))
+            pp_c.extend(chunker.extract_particle_and_punct_transitions(s))
         agg.observe_document_transitions(DOMAIN_CHAT_PERSONA, 100 + doc_uid, trs_c)
+        agg.observe_particle_punct_transitions(DOMAIN_CHAT_PERSONA, 100 + doc_uid, pp_c)
 
-    cfg = ScoringConfig(min_bigram_doc_freq=3, min_chat_bigram_doc_freq=3, min_trigram_doc_freq=3)
+    cfg = ScoringConfig(
+        min_bigram_doc_freq=3,
+        min_chat_bigram_doc_freq=3,
+        min_trigram_doc_freq=3,
+        min_particle_punct_doc_freq=3,
+    )
     full_bi, full_tri = score_track(agg, rules, permissive_only=False, cfg=cfg)
+    full_pp = score_particle_punct_track(agg, permissive_only=False, cfg=cfg)
     perm_bi, perm_tri = score_track(agg, rules, permissive_only=True, cfg=cfg)
+    perm_pp = score_particle_punct_track(agg, permissive_only=True, cfg=cfg)
+    assert any(r.context_key == "資料" and r.target == "を" for r in full_pp)
+    assert any(r.context_key == "お疲れ様です" and r.target == "。" for r in full_pp)
 
     out_dir = tmp_path / "bundle"
     export_dataset_bundle(
@@ -62,6 +77,8 @@ def test_real_curated_tsv_files_parse_cleanly_and_export_e2e(tmp_path: Path) -> 
         full_trigrams=full_tri,
         permissive_bigrams=perm_bi,
         permissive_trigrams=perm_tri,
+        full_particle_punct=full_pp,
+        permissive_particle_punct=perm_pp,
         stream_stats={"fineweb2": DomainStreamStats(5, 5, 15, 0)},
         scoring_config=cfg,
         leak_benchmark_files=["ajimee.jsonl", "anthy.jsonl"],

@@ -15,7 +15,7 @@ from jzqn.chunker import PhraseletChunker
 from jzqn.exporter import export_dataset_bundle, verify_export_bundle
 from jzqn.hf_publish import publish_to_huggingface
 from jzqn.normalize import BenchmarkLeakFilter
-from jzqn.scorer import ScoringConfig, load_curated_rules, score_track
+from jzqn.scorer import ScoringConfig, load_curated_rules, score_particle_punct_track, score_track
 from jzqn.sources import CorpusStreamBudgets, stream_all_pinned_corpora
 
 
@@ -51,10 +51,15 @@ def _cmd_build(args: argparse.Namespace) -> int:
     docs_processed = 0
     for doc in doc_iter:
         doc_transitions = []
+        doc_pp_transitions = []
         for sent in doc.sentences:
-            doc_transitions.extend(chunker.extract_transitions(sent))
+            c_trs, p_trs = chunker.extract_all_transitions(sent)
+            doc_transitions.extend(c_trs)
+            doc_pp_transitions.extend(p_trs)
         if doc_transitions:
             agg.observe_document_transitions(doc.domain_id, doc.doc_uid, doc_transitions)
+        if doc_pp_transitions:
+            agg.observe_particle_punct_transitions(doc.domain_id, doc.doc_uid, doc_pp_transitions)
         docs_processed += 1
         if docs_processed % 5000 == 0:
             elapsed = time.monotonic() - t0
@@ -73,8 +78,10 @@ def _cmd_build(args: argparse.Namespace) -> int:
     )
     print("[jzqn] Scoring `full` track (CC-BY-SA-4.0)...", flush=True)
     full_bi, full_tri = score_track(agg, curated_rules, permissive_only=False, cfg=cfg)
+    full_pp = score_particle_punct_track(agg, permissive_only=False, cfg=cfg)
     print("[jzqn] Scoring `permissive` track (CC-BY-4.0 + ODC-By-1.0)...", flush=True)
     perm_bi, perm_tri = score_track(agg, curated_rules, permissive_only=True, cfg=cfg)
+    perm_pp = score_particle_punct_track(agg, permissive_only=True, cfg=cfg)
 
     manifest = export_dataset_bundle(
         output_dir,
@@ -82,6 +89,8 @@ def _cmd_build(args: argparse.Namespace) -> int:
         full_trigrams=full_tri,
         permissive_bigrams=perm_bi,
         permissive_trigrams=perm_tri,
+        full_particle_punct=full_pp,
+        permissive_particle_punct=perm_pp,
         stream_stats=stream_stats,
         scoring_config=cfg,
         leak_benchmark_files=leak_filter.source_files,

@@ -10,6 +10,7 @@ KIND_CODE_TO_NAME: dict[int, str] = {
     1: "intra",
     2: "bunsetsu",
     3: "curated",
+    4: "particle_punct",
 }
 KIND_NAME_TO_CODE: dict[str, int] = {v: k for k, v in KIND_CODE_TO_NAME.items()}
 
@@ -87,6 +88,10 @@ class InMemoryNgramAggregator:
         # Per-domain total transitions observed (never decremented by pruning, preserving true P_d scale)
         self.bigram_domain_totals: list[int] = [0] * NUM_CORPUS_DOMAINS
         self.trigram_domain_totals: list[int] = [0] * NUM_CORPUS_DOMAINS
+        # Separate accumulator for grammatical particle & punctuation edges so content-word
+        # marginals/entropy remain 100% isolated.
+        self.particle_punct_edges: dict[tuple[int, int], EdgeAccumulator] = {}
+        self.particle_punct_domain_totals: list[int] = [0] * NUM_CORPUS_DOMAINS
         self.prune_sweeps: int = 0
         self.pruned_singletons: int = 0
 
@@ -119,6 +124,32 @@ class InMemoryNgramAggregator:
 
         if len(edges) >= self.max_active_edges:
             self.sweep_singletons()
+
+    def observe_particle_punct_transitions(
+        self,
+        domain_id: int,
+        doc_uid: int,
+        transitions: list[ExtractedTransition],
+    ) -> None:
+        intern = self.vocab.intern
+        pp_edges = self.particle_punct_edges
+        pp_kind = KIND_NAME_TO_CODE["particle_punct"]
+        for tr in transitions:
+            p1_id = intern(tr.prev1)
+            tgt_id = intern(tr.target)
+            read_id = intern(tr.target_reading)
+            self.particle_punct_domain_totals[domain_id] += 1
+            key = (p1_id, tgt_id)
+            acc = pp_edges.get(key)
+            if acc is None:
+                acc = EdgeAccumulator(read_id, pp_kind)
+                pp_edges[key] = acc
+            acc.observe(domain_id, doc_uid, pp_kind)
+
+        if len(pp_edges) >= 900_000:
+            to_del = [k for k, acc in pp_edges.items() if acc.doc_freq_full <= 1]
+            for k in to_del:
+                del pp_edges[k]
 
     def sweep_singletons(self, max_df_to_drop: int = 1) -> int:
         """Drop low-document-frequency tail entries to bound RAM."""

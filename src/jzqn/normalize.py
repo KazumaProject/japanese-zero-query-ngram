@@ -269,31 +269,47 @@ class BenchmarkLeakFilter:
             if not path.is_file():
                 continue
             recorded_sources.append(path.name)
-            with path.open("r", encoding="utf-8") as fh:
-                for line in fh:
+            raw_content = path.read_text(encoding="utf-8").strip()
+            if not raw_content:
+                continue
+            objs: list[Mapping[str, Any]] = []
+            if path.suffix.lower() == ".json":
+                parsed = json.loads(raw_content)
+                if isinstance(parsed, list):
+                    objs = [x for x in parsed if isinstance(x, Mapping)]
+                elif isinstance(parsed, Mapping):
+                    for key in ("items", "data", "examples", "samples"):
+                        if isinstance(parsed.get(key), list):
+                            objs = [x for x in parsed[key] if isinstance(x, Mapping)]
+                            break
+            else:
+                for line in raw_content.splitlines():
                     line = line.strip()
-                    if not line:
-                        continue
-                    obj = json.loads(line)
-                    left = str(obj.get("left") or "")
-                    right = str(obj.get("right") or "")
-                    target = str(obj.get("target") or "")
-                    reading = str(obj.get("reading") or "")
-                    sentence = str(obj.get("sentence") or "")
-                    answers = obj.get("acceptable_answers") or []
-                    if sentence:
-                        texts.append(sentence)
-                    if reading:
-                        texts.append(reading)
-                    if target:
-                        texts.append(left + target + right)
-                        texts.append(target)
-                    for ans in answers:
-                        if isinstance(ans, str) and ans:
-                            texts.append(left + ans + right)
-                            texts.append(ans)
-                    if left and right:
-                        texts.append(left + right)
+                    if line:
+                        obj = json.loads(line)
+                        if isinstance(obj, Mapping):
+                            objs.append(obj)
+
+            for obj in objs:
+                left = str(obj.get("left") or obj.get("context_text") or "")
+                right = str(obj.get("right") or obj.get("right_context_text") or "")
+                target = str(obj.get("target") or "")
+                reading = str(obj.get("reading") or obj.get("input") or "")
+                sentence = str(obj.get("sentence") or obj.get("original_text") or "")
+                answers = obj.get("acceptable_answers") or obj.get("expected_output") or []
+                if sentence:
+                    texts.append(sentence)
+                if reading:
+                    texts.append(reading)
+                if target:
+                    texts.append(left + target + right)
+                    texts.append(target)
+                for ans in answers:
+                    if isinstance(ans, str) and ans:
+                        texts.append(left + ans + right)
+                        texts.append(ans)
+                if left and right:
+                    texts.append(left + right)
         return cls.from_texts(
             texts,
             min_window_chars=min_window_chars,

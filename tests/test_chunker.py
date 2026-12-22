@@ -71,3 +71,24 @@ def test_obligatory_ni_particle_is_not_dropped_in_stem_extraction() -> None:
     # Dropping obligatory 'に' would produce ungrammatical 'お世話 -> なりました'
     assert ("お世話", "なりました") not in by_pair
 
+
+def test_particle_and_punctuation_extraction_is_grammatically_guarded() -> None:
+    chunker = PhraseletChunker()
+    pp = chunker.extract_particle_and_punct_transitions("しかし、私は東京でご飯を食べました。")
+    pairs = {(t.context_key, t.target) for t in pp}
+
+    assert ("しかし", "、") in pairs
+    assert ("私", "は") in pairs
+    assert ("東京", "で") in pairs
+    assert ("ご飯", "を") in pairs
+    assert ("食べました", "。") in pairs
+
+    # Bare noun headline ending in '。' must NOT emit noun -> '。'
+    noun_end = chunker.extract_particle_and_punct_transitions("私の趣味は読書。")
+    noun_pairs = {(t.context_key, t.target) for t in noun_end}
+    assert ("読書", "。") not in noun_pairs
+    # Unconverted non-pronoun pure-hiragana stem ('たから') must NOT emit noun case particles
+    hira_end = chunker.extract_particle_and_punct_transitions("たからが見つかった。")
+    assert ("たから", "が") not in {(t.context_key, t.target) for t in hira_end}
+
+
