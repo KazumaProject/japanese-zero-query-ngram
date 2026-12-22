@@ -1,0 +1,23 @@
+# Python bytecode & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Generated dataset artifacts (published via HF Hub / GitHub Releases)
+artifacts/
+output/
+tmp/
+*.parquet
+*.tsv.zst
+
+# OS files
+.DS_Store
